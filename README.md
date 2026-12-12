@@ -5,16 +5,38 @@ with **TMDB** metadata (posters, backdrops, plots, cast & crew, ratings, year,
 country, genres), organises them into a clean catalogue, and plays everything
 inside the app with a full-featured **Media3 / ExoPlayer** player.
 
-- **Package:** `com.cinevault.app` · **Min Android:** 8.0 (API 26) · **Target:** Android 15 (API 35)
-- **Stack:** Kotlin + Jetpack Compose (Material 3), Room, Coil, OkHttp, Media3 ExoPlayer
+- **Package:** `com.cinevault.app` · **Min Android:** 8.0 (API 26) · **Target:** Android 15 (API 35) · **Version:** 2.0.0
+- **Stack:** Kotlin + Jetpack Compose (Material 3), Room, Coil, OkHttp, Media3 ExoPlayer + LibVLC fallback engine
+
+## What's new in 2.0.0
+
+- **Universal playback (MX Player/VLC-style):** ExoPlayer/MediaCodec first; if a codec fails
+  (4K HEVC profiles, E-AC3/DTS audio, AV1…), playback automatically retries in **LibVLC**
+  without leaving the player. Engine is selectable in Settings → Player (Auto/ExoPlayer/VLC).
+  Files are handed to LibVLC via an open FileDescriptor so SAF/MediaStore URIs work under scoped storage.
+- **Subtitles fixed:** the duplicate line (built-in + custom rendering) is gone — exactly one
+  styled subtitle line, with the built-in subtitle view hidden in Exo mode and LibVLC's own
+  rendering in VLC mode.
+- **Season/episode formatting:** zero-padded `S01 · E01` chips everywhere (details header no
+  longer wraps), `S01 E02` poster badges, `E01` episode rows, player title `S01 · E01 · 2011`.
+- **Home grouping:** hero carousel and Recently Added collapse TV episodes into a single show
+  entry (3 episodes = 1 card), like the reference app.
+- **Smoothness:** window now prefers the device's highest refresh rate (up to 120 Hz),
+  seek-bar position polling is isolated so playback ticks don't recompose the whole player,
+  screen switching no longer cross-fades (double composition), poster rows use stable LazyRow
+  keys, and Coil gets sized memory/disk caches.
+- **Design pass** matching the provided VidHub reference screens: centred hero (title/meta/plot/
+  ratings), “Files” library pill with Rescan/Edit menu, 4-tab bottom bar
+  (Home · Files · Library · Settings). Implemented in this codebase's own Compose UI —
+  no assets or code were copied from the reference APK.
 
 ## Install (ready-built APK)
 
-`CineVault-v1.0.0-debug.apk` (in this folder) — copy it to the phone and open it,
+`CineVault-v2.0.0-debug.apk` (in this folder; v1.0.0 is kept as `CineVault-v1.0.0-debug.apk`) — copy it to the phone and open it,
 or install over USB:
 
 ```powershell
-adb install -r CineVault-v1.0.0-debug.apk
+adb install -r CineVault-v2.0.0-debug.apk
 ```
 
 > **Xiaomi / MIUI note:** `adb install` fails with `INSTALL_FAILED_USER_RESTRICTED`
@@ -71,7 +93,7 @@ actually fetched are shown.)
   and per-episode progress, genre chips, full details table, file info, and
   **More Like This** (local matches open directly; others preview from TMDB).
 
-**Player** (Media3 ExoPlayer, hardware decoding)
+**Player** (Media3 ExoPlayer + LibVLC fallback, hardware decoding where supported)
 | Gesture / control | Action |
 |---|---|
 | Swipe ◀ ▶ | Seek (live preview with time delta) |
@@ -128,8 +150,11 @@ app/src/main/java/com/cinevault/app/
 ## Notes & limitations
 
 - **Missing-match files are kept, not hidden** — they show thumbnails until matched.
-- Codec/container support (e.g. some AV1/HEVC profiles, DTS audio) follows what
-  the device decoders + Media3 support; unsupported files get the external-player fallback.
+- Codec coverage: ExoPlayer/MediaCodec first; on any playback error the player retries once
+  in LibVLC (HEVC/AV1/VP9, E-AC3/DTS/TrueHD, ASS/PGS subs…), which is the MX/VLC model. Extreme
+  cases (e.g. software-decoding 4K60 HEVC on a weak device) can still drop frames; truly
+  unsupported files get the external-player fallback. Note: LibVLC is GPL/LGPL — see
+  videolan.org/vlc for licensing if you redistribute.
 - The “Servers” tab in the reference app is replaced by **Library/Search** —
   this build is local-files only, by design.
 - This product uses the TMDB API but is not endorsed or certified by TMDB.

@@ -13,6 +13,8 @@ data class PlayerPrefs(
     val rememberSpeed: Boolean = true,
     val autoPlayNextEpisode: Boolean = true,
     val lockOrientationLandscape: Boolean = true,
+    /** "auto" = ExoPlayer with LibVLC fallback on codec errors; "exo" / "vlc" force an engine. */
+    val engineMode: String = "auto",
 )
 
 class SettingsStore(context: Context) {
@@ -63,6 +65,7 @@ class SettingsStore(context: Context) {
             rememberSpeed = prefs.getBoolean("rem_speed", true),
             autoPlayNextEpisode = prefs.getBoolean("auto_next", true),
             lockOrientationLandscape = prefs.getBoolean("lock_land", true),
+            engineMode = prefs.getString("engine_mode", "auto") ?: "auto",
         )
         set(v) {
             prefs.edit()
@@ -72,6 +75,7 @@ class SettingsStore(context: Context) {
                 .putBoolean("rem_speed", v.rememberSpeed)
                 .putBoolean("auto_next", v.autoPlayNextEpisode)
                 .putBoolean("lock_land", v.lockOrientationLandscape)
+                .putString("engine_mode", v.engineMode)
                 .apply()
             bump()
         }

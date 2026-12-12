@@ -118,6 +118,7 @@ import kotlinx.coroutines.withContext
 
 class PlayerActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
+    internal var vlcPlayerRef: org.videolan.libvlc.MediaPlayer? = null
     private var repo: LibraryRepository? = null
     private var videoId: String? = null
     private var startPositionMs: Long = 0
@@ -131,6 +132,7 @@ class PlayerActivity : ComponentActivity() {
     @OptIn(UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.cinevault.app.applyMaxRefreshRate(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         repo = (application as CineVaultApp).repository
         videoId = intent.getStringExtra(EXTRA_VIDEO_ID)
@@ -157,6 +159,7 @@ class PlayerActivity : ComponentActivity() {
                     externalTitle = externalTitle,
                     startPositionMs = startPositionMs,
                     onPlayerCreated = { p -> player = p },
+                    onVlcCreated = { mp -> vlcPlayerRef = mp },
                     onVideoLoaded = { v -> currentVideo = v; videoId = v?.id },
                 )
             }
@@ -179,13 +182,14 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (player?.isPlaying == true) enterPip()
+        if (player?.isPlaying == true || vlcPlayerRef?.isPlaying == true) enterPip()
     }
 
     override fun onStop() {
         super.onStop()
         if (!isInPictureInPictureMode) {
             player?.pause()
+            runCatching { vlcPlayerRef?.pause() }
             saveProgressNow()
         }
     }
@@ -194,14 +198,24 @@ class PlayerActivity : ComponentActivity() {
         saveProgressNow()
         player?.release()
         player = null
+        runCatching { vlcPlayerRef?.stop(); vlcPlayerRef?.release() }
+        vlcPlayerRef = null
         super.onDestroy()
     }
 
     private fun saveProgressNow() {
-        val p = player ?: return
         val id = videoId ?: return
-        val pos = p.currentPosition
-        val dur = if (p.duration > 0) p.duration else (currentVideo?.durationMs ?: 0L)
+        val vlc = vlcPlayerRef
+        val pos: Long
+        val dur: Long
+        if (vlc != null) {
+            pos = vlc.time.coerceAtLeast(0)
+            dur = if (vlc.length > 0) vlc.length else (currentVideo?.durationMs ?: 0L)
+        } else {
+            val p = player ?: return
+            pos = p.currentPosition
+            dur = if (p.duration > 0) p.duration else (currentVideo?.durationMs ?: 0L)
+        }
         val r = repo ?: return
         lifecycleScope.launch { runCatching { r.setProgress(id, pos, dur) } }
     }
@@ -238,6 +252,7 @@ private fun PlayerRoot(
     externalTitle: String?,
     startPositionMs: Long,
     onPlayerCreated: (ExoPlayer) -> Unit,
+    onVlcCreated: (org.videolan.libvlc.MediaPlayer) -> Unit,
     onVideoLoaded: (LocalVideo?) -> Unit,
 ) {
     val context = LocalContext.current
@@ -246,11 +261,16 @@ private fun PlayerRoot(
     var video by remember { mutableStateOf<LocalVideo?>(null) }
     var loaded by remember { mutableStateOf(videoId == null && externalUri == null) }
     var playerRef by remember { mutableStateOf<ExoPlayer?>(null) }
+    var engineVlc by remember { mutableStateOf(false) }
+    var vlcPlayer by remember { mutableStateOf<org.videolan.libvlc.MediaPlayer?>(null) }
+    var vlcLib by remember { mutableStateOf<org.videolan.libvlc.LibVLC?>(null) }
+    var vlcFd by remember { mutableStateOf<android.os.ParcelFileDescriptor?>(null) }
+    var vlcFallbackTried by remember { mutableStateOf(false) }
+    var currentUri by remember { mutableStateOf<Uri?>(externalUri) }
     var isPlaying by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(true) }
-    var currentPos by remember { mutableLongStateOf(0L) }
-    var duration by remember { mutableLongStateOf(0L) }
-    var bufferedPercent by remember { mutableIntStateOf(0) }
+    // Position/duration are polled inside CustomSeekBar/PlayerTimeLabel only,
+    // so playback ticks don't recompose the whole player screen.
     var controlsVisible by remember { mutableStateOf(true) }
     var locked by remember { mutableStateOf(false) }
     var inPip by remember { mutableStateOf(false) }
@@ -292,6 +312,39 @@ private fun PlayerRoot(
         hudKind = kind; hudText = text; hudFraction = fraction.coerceIn(0f, 1f)
     }
 
+    // ---- Engine abstraction (ExoPlayer primary, LibVLC fallback) ----
+    fun currentPositionMs(): Long =
+        if (engineVlc) (vlcPlayer?.time ?: 0L).coerceAtLeast(0L)
+        else playerRef?.currentPosition?.coerceAtLeast(0L) ?: 0L
+
+    fun currentDurationMs(): Long =
+        if (engineVlc) (vlcPlayer?.length ?: 0L).coerceAtLeast(0L)
+        else playerRef?.duration?.takeIf { it > 0 } ?: 0L
+
+    fun seekToMs(target: Long) {
+        if (engineVlc) vlcPlayer?.setTime(target.coerceAtLeast(0L))
+        else playerRef?.seekTo(target.coerceAtLeast(0L))
+    }
+
+    fun applySpeed(v: Float) {
+        if (engineVlc) runCatching { vlcPlayer?.rate = v }
+        else playerRef?.setPlaybackSpeed(v)
+    }
+
+    fun refreshVlcTracks() {
+        val mp = vlcPlayer ?: return
+        runCatching {
+            val audios = mp.audioTracks?.toList().orEmpty()
+            audioTracks = audios.map { t ->
+                TrackOption(0, t.id, t.name?.takeIf { it.isNotBlank() } ?: "Audio ${t.id}", mp.audioTrack == t.id)
+            }
+            val subs = mp.spuTracks?.toList().orEmpty()
+            textTracks = subs.map { t ->
+                TrackOption(0, t.id, t.name?.takeIf { it.isNotBlank() } ?: "Subtitle ${t.id}", mp.spuTrack == t.id)
+            }
+        }
+    }
+
     // ---- Load video row (for next-episode / progress), and build player once ----
     LaunchedEffect(Unit) {
         if (videoId != null) {
@@ -316,13 +369,108 @@ private fun PlayerRoot(
 
     disposableEffectForPip(activity) { pip -> inPip = pip }
 
-    val playerView = remember { PlayerView(context).apply { useController = false; setShutterBackgroundColor(0) } }
+    val playerView = remember {
+        PlayerView(context).apply {
+            useController = false
+            setShutterBackgroundColor(0)
+            // We render cues ourselves in Compose (user-sized, styled). Leaving
+            // PlayerView's built-in SubtitleView visible rendered every line twice.
+            subtitleView?.visibility = android.view.View.GONE
+        }
+    }
+    val vlcVideoLayout = remember {
+        org.videolan.libvlc.util.VLCVideoLayout(context).apply { visibility = android.view.View.GONE }
+    }
+    val videoContainer = remember {
+        android.widget.FrameLayout(context).apply {
+            addView(playerView, android.widget.FrameLayout.LayoutParams(-1, -1))
+            addView(vlcVideoLayout, android.widget.FrameLayout.LayoutParams(-1, -1))
+        }
+    }
+    fun setEngineViews(vlc: Boolean) {
+        playerView.visibility = if (vlc) android.view.View.GONE else android.view.View.VISIBLE
+        vlcVideoLayout.visibility = if (vlc) android.view.View.VISIBLE else android.view.View.GONE
+    }
+
+    fun startVlcPlayback(targetUri: Uri, resumePos: Long) {
+        currentUri = targetUri
+        val lib = vlcLib ?: org.videolan.libvlc.LibVLC(context, arrayListOf("-vv")).also { vlcLib = it }
+        val mp = vlcPlayer ?: org.videolan.libvlc.MediaPlayer(lib).also { created ->
+            vlcPlayer = created
+            onVlcCreated(created)
+            runCatching {
+                created.setEventListener { event ->
+                    when (event.type) {
+                        org.videolan.libvlc.MediaPlayer.Event.Playing -> { isPlaying = true; isBuffering = false }
+                        org.videolan.libvlc.MediaPlayer.Event.Paused -> isPlaying = false
+                        org.videolan.libvlc.MediaPlayer.Event.Stopped -> isPlaying = false
+                        org.videolan.libvlc.MediaPlayer.Event.Buffering -> isBuffering = true
+                        org.videolan.libvlc.MediaPlayer.Event.EndReached -> {
+                            isPlaying = false; isBuffering = false; ended = true
+                            endedCountdown = if (repo.settings.playerPrefs.autoPlayNextEpisode && nextEpisode != null) 8 else 0
+                        }
+                        org.videolan.libvlc.MediaPlayer.Event.EncounteredError ->
+                            errorMessage = "LibVLC could not play this file either — its codec/container is still unsupported on this device."
+                        org.videolan.libvlc.MediaPlayer.Event.ESSelected -> refreshVlcTracks()
+                        org.videolan.libvlc.MediaPlayer.Event.TimeChanged -> isBuffering = false
+                        else -> { /* LengthChanged handled by polling */ }
+                    }
+                }
+            }
+        }
+        // Free the ExoPlayer decoder before handing the surface to VLC.
+        runCatching { playerRef?.stop() }
+        runCatching { playerRef?.release() }
+        playerView.player = null
+        engineVlc = true
+        setEngineViews(true)
+        errorMessage = null
+        cues = emptyList() // LibVLC renders subtitles itself; avoid double lines.
+        ended = false
+        runCatching {
+            mp.attachViews(vlcVideoLayout, null, false, false)
+            // LibVLC handles content:// poorly, and raw paths under scoped
+            // storage may be unreadable even when the SAF/MediaStore URI is
+            // granted. Prefer an open FileDescriptor from the resolver (works
+            // with any granted URI); fall back to a resolved readable path.
+            val path = resolveMediaPath(context, targetUri)
+            val readablePath = path?.takeIf { java.io.File(it).canRead() }
+            val pfd = if (readablePath == null) {
+                runCatching { context.contentResolver.openFileDescriptor(targetUri, "r") }.getOrNull()
+            } else null
+            runCatching { vlcFd?.close() }
+            vlcFd = pfd
+            val media = when {
+                pfd != null -> org.videolan.libvlc.Media(lib, pfd.fileDescriptor)
+                readablePath != null -> org.videolan.libvlc.Media(lib, readablePath)
+                !path.isNullOrBlank() -> org.videolan.libvlc.Media(lib, path)
+                else -> org.videolan.libvlc.Media(lib, targetUri)
+            }
+            // Hardware decode where possible; LibVLC falls back to software internally.
+            media.setHWDecoderEnabled(true, false)
+            mp.media = media
+            media.release()
+            mp.play()
+            isBuffering = true
+            applySpeed(playbackSpeed)
+            if (resumePos > 10_000) {
+                scope.launch { delay(900); runCatching { mp.setTime(resumePos) } }
+            }
+            scope.launch { delay(700); refreshVlcTracks() }
+        }.onFailure { errorMessage = it.message ?: "Failed to start LibVLC playback" }
+    }
 
     DisposableEffect(Unit) {
         val initialSpeed = if (repo.settings.playerPrefs.rememberSpeed) repo.settings.lastSpeed
                            else repo.settings.playerPrefs.defaultSpeed
         playbackSpeed = initialSpeed
-        val exo = ExoPlayer.Builder(context)
+        // ExoPlayer/MediaCodec first (hardware, efficient). If the device
+        // decoder rejects the format (4K HEVC profile, E-AC3/DTS audio…),
+        // onPlayerError automatically falls back to LibVLC below.
+        val renderersFactory = androidx.media3.exoplayer.DefaultRenderersFactory(context)
+            .setExtensionRendererMode(androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
+        val exo = ExoPlayer.Builder(context, renderersFactory)
             .setAudioAttributes(androidx.media3.common.AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             .build()
@@ -333,6 +481,11 @@ private fun PlayerRoot(
 
         val uri = video?.uriString?.let { Uri.parse(it) } ?: externalUri
             ?: videoId?.let { Uri.parse(it) }
+        currentUri = uri
+        if (repo.settings.playerPrefs.engineMode == "vlc" && uri != null) {
+            startVlcPlayback(uri, startPositionMs)
+            return@DisposableEffect onDispose { /* LibVLC released by activity onDestroy */ }
+        }
         if (uri != null) {
             val builder = MediaItem.Builder()
                 .setUri(uri)
@@ -374,7 +527,6 @@ private fun PlayerRoot(
             override fun onPlaybackStateChanged(state: Int) {
                 isBuffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) {
-                    duration = exo.duration.coerceAtLeast(0)
                     if (startPositionMs > 10_000 && exo.currentPosition < 5000) exo.seekTo(startPositionMs)
                 }
                 if (state == Player.STATE_ENDED) {
@@ -384,10 +536,21 @@ private fun PlayerRoot(
             }
             override fun onIsPlayingChanged(playing: Boolean) { isPlaying = playing }
             override fun onPlayerError(error: PlaybackException) {
+                // Any first playback failure (codec, source, renderer) gets one
+                // LibVLC retry — it opens files ExoPlayer sometimes rejects.
+                val isCodecIssue = !engineVlc && !vlcFallbackTried &&
+                    repo.settings.playerPrefs.engineMode != "exo"
+                val target = currentUri
+                if (isCodecIssue && target != null) {
+                    vlcFallbackTried = true
+                    errorMessage = null
+                    scope.launch { startVlcPlayback(target, currentPositionMs()) }
+                    return
+                }
                 errorMessage = error.message ?: "Playback error (${error.errorCodeName})"
             }
             override fun onCues(cuesList: MutableList<Cue>) {
-                cues = cuesList.mapNotNull { it.text?.toString() }.filter { it.isNotBlank() }
+                cues = cuesList.mapNotNull { it.text?.toString() }.filter { it.isNotBlank() }.distinct()
             }
             override fun onTracksChanged(tracks: Tracks) {
                 val audios = mutableListOf<TrackOption>(); val texts = mutableListOf<TrackOption>()
@@ -412,21 +575,6 @@ private fun PlayerRoot(
         }
     }
 
-    // Polling position
-    LaunchedEffect(playerRef) {
-        val p = playerRef ?: return@LaunchedEffect
-        while (true) {
-            currentPos = p.currentPosition.coerceAtLeast(0)
-            if (p.duration > 0) duration = p.duration
-            bufferedPercent = p.bufferedPercentage
-            delay(300)
-            // auto-hide controls
-            if (controlsVisible && p.isPlaying && !locked && hudKind == null) {
-                // handled by separate timer below
-            }
-        }
-    }
-
     // Auto-hide controls after 3.5s of playing
     LaunchedEffect(controlsVisible, isPlaying, hudKind, locked) {
         if (controlsVisible && isPlaying && !locked && hudKind == null && !showAudioSheet && !showSubSheet && !showSpeedSheet) {
@@ -439,7 +587,7 @@ private fun PlayerRoot(
         if (hudKind != null) {
             val kind = hudKind
             delay(900)
-            if (kind == "speed") playerRef?.setPlaybackSpeed(playbackSpeed)
+            if (kind == "speed") applySpeed(playbackSpeed)
             hudKind = null
         }
     }
@@ -448,13 +596,35 @@ private fun PlayerRoot(
         if (doubleTapFlash.second > 0) { delay(650); doubleTapFlash = "" to 0L }
     }
 
-    // Periodic progress save
-    LaunchedEffect(playerRef) {
-        val p = playerRef ?: return@LaunchedEffect
+    // Periodic progress save (engine-aware)
+    LaunchedEffect(playerRef, engineVlc) {
         while (true) {
             delay(5000)
             val cur = video ?: continue
-            if (p.duration > 0) runCatching { repo.setProgress(cur.id, p.currentPosition, p.duration) }
+            val dur = currentDurationMs()
+            if (dur > 0) runCatching { repo.setProgress(cur.id, currentPositionMs(), dur) }
+        }
+    }
+
+    fun playNextEpisode(nx: LocalVideo) {
+        val resume = nvResumePos(nx)
+        fun afterLoaded(nv: LocalVideo) {
+            video = nv; onVideoLoaded(nv); ended = false; endedCountdown = 0
+            scope.launch {
+                val sibs = withContext(Dispatchers.IO) {
+                    if (nv.tmdbId != null && nv.tmdbType == "tv") repo.dao.byTmdb(nv.tmdbId, "tv")
+                    else if (nv.isTv) repo.dao.allOnce().filter { it.cleanTitle == nv.cleanTitle }
+                    else emptyList()
+                }
+                nextEpisode = findNextEpisode(nv, sibs)
+            }
+        }
+        if (engineVlc) {
+            startVlcPlayback(Uri.parse(nx.uriString), resume)
+            afterLoaded(nx)
+            scope.launch { delay(700); refreshVlcTracks() }
+        } else {
+            playEpisode(exo = playerRef, next = nx, scope = scope, onLoaded = { afterLoaded(it) }, context = context, resumePos = resume)
         }
     }
 
@@ -463,38 +633,35 @@ private fun PlayerRoot(
         if (ended && endedCountdown > 0) {
             delay(1000)
             if (endedCountdown <= 1) {
-                nextEpisode?.let { nx ->
-                    playEpisode(exo = playerRef, next = nx, scope = scope, onLoaded = { nv ->
-                        video = nv; onVideoLoaded(nv); ended = false; endedCountdown = 0
-                        scope.launch {
-                            val sibs = withContext(Dispatchers.IO) {
-                                if (nv.tmdbId != null && nv.tmdbType == "tv") repo.dao.byTmdb(nv.tmdbId, "tv")
-                                else if (nv.isTv) repo.dao.allOnce().filter { it.cleanTitle == nv.cleanTitle }
-                                else emptyList()
-                            }
-                            nextEpisode = findNextEpisode(nv, sibs)
-                        }
-                    }, context = context, resumePos = nvResumePos(nx))
-                }
+                nextEpisode?.let { playNextEpisode(it) }
                 endedCountdown = 0
             } else endedCountdown -= 1
         }
     }
 
     fun togglePlay() {
-        val p = playerRef ?: return
         pokeControls()
+        if (engineVlc) {
+            val mp = vlcPlayer ?: return
+            if (mp.isPlaying) mp.pause() else { if (ended) { mp.setTime(0); ended = false }; mp.play() }
+            return
+        }
+        val p = playerRef ?: return
         if (p.isPlaying) p.pause() else { if (ended) { p.seekTo(0); ended = false }; p.play() }
     }
     fun seekBy(deltaMs: Long) {
-        val p = playerRef ?: return
-        val dur = if (p.duration > 0) p.duration else duration
-        val target = (p.currentPosition + deltaMs).coerceIn(0L, if (dur > 0) dur else Long.MAX_VALUE)
-        p.seekTo(target)
-        currentPos = target
+        val dur = currentDurationMs()
+        val target = (currentPositionMs() + deltaMs).coerceIn(0L, if (dur > 0) dur else Long.MAX_VALUE)
+        seekToMs(target)
         pokeControls()
     }
     fun selectAudio(opt: TrackOption) {
+        if (engineVlc) {
+            runCatching { vlcPlayer?.setAudioTrack(opt.trackIndex) }
+            showAudioSheet = false; pokeControls()
+            scope.launch { delay(350); refreshVlcTracks() }
+            return
+        }
         val p = playerRef ?: return
         val tracks = p.currentTracks
         val group = tracks.groups.getOrNull(opt.groupIndex) ?: return
@@ -505,6 +672,12 @@ private fun PlayerRoot(
         showAudioSheet = false; pokeControls()
     }
     fun selectSubtitle(opt: TrackOption?) {
+        if (engineVlc) {
+            runCatching { vlcPlayer?.setSpuTrack(opt?.trackIndex ?: -1) }
+            showSubSheet = false; pokeControls()
+            scope.launch { delay(350); refreshVlcTracks() }
+            return
+        }
         val p = playerRef ?: return
         if (opt == null) {
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
@@ -519,9 +692,8 @@ private fun PlayerRoot(
         showSubSheet = false; pokeControls()
     }
     fun setSpeed(v: Float) {
-        val p = playerRef ?: return
         playbackSpeed = v
-        p.setPlaybackSpeed(v)
+        applySpeed(v)
         if (repo.settings.playerPrefs.rememberSpeed) repo.settings.lastSpeed = v
         showSpeedSheet = false; pokeControls()
     }
@@ -561,9 +733,8 @@ private fun PlayerRoot(
                             controlsVisible = true
                         },
                         onLongPress = {
-                            val p = playerRef
-                            if (p != null && p.isPlaying) {
-                                p.setPlaybackSpeed(2f)
+                            if (isPlaying) {
+                                applySpeed(2f)
                                 toastHud("speed", "2× speed", 1f)
                             }
                         },
@@ -580,7 +751,7 @@ private fun PlayerRoot(
                         onDragStart = { offset ->
                             axis = null; totalDx = 0f; totalDy = 0f
                             val p = playerRef
-                            seekStartPos = p?.currentPosition ?: currentPos
+                            seekStartPos = p?.currentPosition ?: 0L
                             pendingSeekStart = seekStartPos
                             volStart = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                             brightStart = brightness
@@ -589,17 +760,15 @@ private fun PlayerRoot(
                         onDragEnd = {
                             val p = playerRef
                             if (axis == "seek" && p != null) {
-                                val dur = if (p.duration > 0) p.duration else duration
+                                val dur = if (p.duration > 0) p.duration else 0L
                                 val deltaSec = (totalDx / size.width * ((dur.coerceAtLeast(0) / 1000f).coerceAtLeast(60f)))
                                 val targetMs = seekStartPos + (deltaSec * 1000).toLong()
-                                // totalDx already is px; compute in onDrag instead for live HUD, seek here:
                                 p.seekTo(targetMs.coerceIn(0L, if (dur > 0) dur else Long.MAX_VALUE))
-                                currentPos = targetMs.coerceAtLeast(0)
                             }
                             axis = null; totalDx = 0f; totalDy = 0f
                             // restore speed if long-press boosted (tap detector doesn't signal release; drag end covers most)
                             if (hudKind == "speed") {
-                                playerRef?.setPlaybackSpeed(playbackSpeed); hudKind = null
+                                applySpeed(playbackSpeed); hudKind = null
                             }
                         },
                         onDrag = { change, dragAmount ->
@@ -613,7 +782,7 @@ private fun PlayerRoot(
                             when (axis) {
                                 "seek" -> {
                                     val p = playerRef
-                                    val dur = if ((p?.duration ?: 0) > 0) p!!.duration else duration
+                                    val dur = if ((p?.duration ?: 0) > 0) p!!.duration else 0L
                                     val totalSec = (dur / 1000f).coerceAtLeast(1f)
                                     val deltaMs = (totalDx / w * totalSec * 1000f).toLong()
                                     val target = (seekStartPos + deltaMs).coerceIn(0L, if (dur > 0) dur else Long.MAX_VALUE)
@@ -641,7 +810,7 @@ private fun PlayerRoot(
                 } else Modifier
             )
     ) {
-        AndroidView(factory = { playerView }, modifier = Modifier.fillMaxSize())
+        AndroidView(factory = { videoContainer }, modifier = Modifier.fillMaxSize())
 
         // Buffering
         if (isBuffering && !inPip) {
@@ -697,7 +866,7 @@ private fun PlayerRoot(
         }
 
         // Subtitles (custom rendered cues)
-        if (cues.isNotEmpty() && !inPip) {
+        if (cues.isNotEmpty() && !inPip && !engineVlc) {
             Column(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .padding(horizontal = 24.dp, vertical = if (controlsVisible) 92.dp else 28.dp),
@@ -758,7 +927,7 @@ private fun PlayerRoot(
                         color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1,
                     )
                     val sub = listOfNotNull(
-                        video?.takeIf { it.episode != null }?.let { "S${it.season ?: 1} · E${it.episode}" },
+                        video?.takeIf { it.episode != null }?.let { Formatters.seasonEpisode(it.season, it.episode) },
                         video?.year?.toString(),
                         video?.let { Formatters.resolutionLabel(it.width, it.height) }?.takeIf { s -> s.isNotBlank() },
                     ).joinToString(" · ")
@@ -785,20 +954,22 @@ private fun PlayerRoot(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 CustomSeekBar(
-                    positionMs = currentPos, durationMs = duration, bufferedPercent = bufferedPercent,
-                    onSeek = { target ->
-                        playerRef?.seekTo(target); currentPos = target; pokeControls()
-                    },
-                    onScrubbing = { scrubbing -> controlsVisible = true },
+                    pollKey = engineVlc,
+                    positionProvider = { currentPositionMs() },
+                    durationProvider = { currentDurationMs() },
+                    bufferedProvider = { if (engineVlc) 100 else playerRef?.bufferedPercentage ?: 0 },
+                    onSeek = { seekToMs(it) },
+                    onSeeked = { pokeControls() },
                 )
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(
-                        "${Formatters.formatDuration(currentPos)} / ${Formatters.formatDuration(duration)}",
-                        color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                    PlayerTimeLabel(
+                        pollKey = engineVlc,
+                        positionProvider = { currentPositionMs() },
+                        durationProvider = { currentDurationMs() },
                     )
                     Spacer(Modifier.width(8.dp))
                     IconButton(onClick = { seekBy(-doubleTapSec * 1000L) }) {
@@ -813,9 +984,7 @@ private fun PlayerRoot(
                     }
                     if (nextEpisode != null) {
                         IconButton(onClick = {
-                            nextEpisode?.let { nx ->
-                                playEpisode(playerRef, nx, scope, { nv -> video = nv; onVideoLoaded(nv); ended = false }, context, nvResumePos(nx))
-                            }
+                            nextEpisode?.let { playNextEpisode(it) }
                         }) { Icon(Icons.Filled.SkipNext, contentDescription = "Next episode", tint = Color.White, modifier = Modifier.size(28.dp)) }
                     }
                     Spacer(Modifier.weight(1f))
@@ -838,6 +1007,15 @@ private fun PlayerRoot(
                             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                         }
                         playerView.resizeMode = resizeMode
+                        if (engineVlc) {
+                            runCatching {
+                                vlcPlayer?.videoScale = when (resizeMode) {
+                                    AspectRatioFrameLayout.RESIZE_MODE_FIT -> org.videolan.libvlc.MediaPlayer.ScaleType.SURFACE_BEST_FIT
+                                    AspectRatioFrameLayout.RESIZE_MODE_FILL -> org.videolan.libvlc.MediaPlayer.ScaleType.SURFACE_FILL
+                                    else -> org.videolan.libvlc.MediaPlayer.ScaleType.SURFACE_FILL
+                                }
+                            }
+                        }
                         pokeControls()
                     }) {
                         Icon(Icons.Filled.Fullscreen, contentDescription = "Resize (fit/fill/zoom): $resizeMode", tint = Color.White, modifier = Modifier.size(25.dp))
@@ -855,7 +1033,7 @@ private fun PlayerRoot(
                 ) {
                     Text("Could not play this file", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                     Text(msg, color = TextSec, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
-                    Text("Some codecs (e.g. certain AV1/HEVC profiles) depend on your device decoders. Try opening it in an external player.", color = TextSec, textAlign = TextAlign.Center, fontSize = 12.sp)
+                    Text("Both the system player and the LibVLC fallback failed on this file. Try another audio track, or open it externally.", color = TextSec, textAlign = TextAlign.Center, fontSize = 12.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         TextButton(onClick = { openExternal(context, video?.uriString ?: externalUri?.toString(), video?.mimeType ?: "video/*") }) {
                             Text("Open externally", color = Accent)
@@ -875,13 +1053,13 @@ private fun PlayerRoot(
                 ) {
                     Text("Up next", color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        nextEpisode!!.let { "S${it.season ?: 1} · E${it.episode}: ${it.episodeTitle ?: it.displayTitle}" },
+                        nextEpisode!!.let { "${Formatters.seasonEpisode(it.season, it.episode)}: ${it.episodeTitle ?: it.displayTitle}" },
                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
                     )
                     if (endedCountdown > 0) Text("Auto-playing in ${endedCountdown}s…", color = Accent, fontSize = 13.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         TextButton(onClick = {
-                            nextEpisode?.let { nx -> playEpisode(playerRef, nx, scope, { nv -> video = nv; onVideoLoaded(nv); ended = false; endedCountdown = 0 }, context, nvResumePos(nx)) }
+                            nextEpisode?.let { playNextEpisode(it) }
                         }) { Text("Play now", color = Accent, fontWeight = FontWeight.Bold) }
                         TextButton(onClick = { endedCountdown = 0; ended = false }) { Text("Cancel", color = Color.White) }
                     }
@@ -1042,6 +1220,40 @@ private fun playEpisode(
     }
 }
 
+/** Resolves a MediaStore/SAF content URI to a real file path for LibVLC (which handles content:// poorly). */
+private fun resolveMediaPath(context: Context, uri: Uri): String? {
+    if (uri.scheme == "file") return uri.path
+    // SAF document/tree URIs encode the volume + relative path in the document id.
+    runCatching {
+        if (android.provider.DocumentsContract.isDocumentUri(context, uri) ||
+            android.provider.DocumentsContract.isTreeUri(uri)
+        ) {
+            val docId = android.provider.DocumentsContract.getDocumentId(uri)
+            val sep = docId.indexOf(':')
+            if (sep > 0) {
+                val volume = docId.substring(0, sep)
+                val relative = docId.substring(sep + 1)
+                val root = if (volume == "primary") {
+                    android.os.Environment.getExternalStorageDirectory().absolutePath
+                } else {
+                    "/storage/$volume"
+                }
+                return "$root/$relative"
+            }
+        }
+    }
+    // MediaStore _DATA column (works with media permission on most devices).
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(android.provider.MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(android.provider.MediaStore.MediaColumns.DATA)
+                if (idx >= 0) return c.getString(idx)
+            }
+        }
+    }
+    return null
+}
+
 private fun openExternal(context: Context, uriString: String?, mime: String) {
     val uri = uriString?.let { Uri.parse(it) } ?: return
     val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -1053,14 +1265,33 @@ private fun openExternal(context: Context, uriString: String?, mime: String) {
 
 @Composable
 private fun CustomSeekBar(
-    positionMs: Long,
-    durationMs: Long,
-    bufferedPercent: Int,
+    pollKey: Any?,
+    positionProvider: () -> Long,
+    durationProvider: () -> Long,
+    bufferedProvider: () -> Int,
     onSeek: (Long) -> Unit,
-    onScrubbing: (Boolean) -> Unit,
+    onSeeked: () -> Unit,
 ) {
+    // Position polling lives here so ticks recompose only this bar, not the whole screen.
+    var posMs by remember(pollKey) { mutableLongStateOf(positionProvider().coerceAtLeast(0L)) }
+    var durationMs by remember(pollKey) { mutableLongStateOf(durationProvider().coerceAtLeast(0L)) }
+    var bufferedPercent by remember(pollKey) { mutableIntStateOf(bufferedProvider()) }
+    LaunchedEffect(pollKey) {
+        while (true) {
+            posMs = positionProvider().coerceAtLeast(0L)
+            val d = durationProvider()
+            if (d > 0) durationMs = d
+            bufferedPercent = bufferedProvider()
+            delay(200)
+        }
+    }
+    fun commitSeek(targetMs: Long) {
+        onSeek(targetMs)
+        posMs = targetMs
+        onSeeked()
+    }
     var scrubFraction by remember { mutableStateOf<Float?>(null) }
-    val fraction = scrubFraction ?: if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    val fraction = scrubFraction ?: if (durationMs > 0) (posMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
     Box(
         Modifier.fillMaxWidth().height(28.dp)
             .pointerInput(durationMs) {
@@ -1068,7 +1299,7 @@ private fun CustomSeekBar(
                     onTap = { offset ->
                         if (durationMs > 0) {
                             val f = (offset.x / size.width).coerceIn(0f, 1f)
-                            onSeek((f * durationMs).toLong())
+                            commitSeek((f * durationMs).toLong())
                         }
                     },
                     onDoubleTap = { /* double-tap handled by surface gesture */ },
@@ -1079,14 +1310,13 @@ private fun CustomSeekBar(
                     onDragStart = { offset ->
                         if (durationMs > 0) {
                             scrubFraction = (offset.x / size.width).coerceIn(0f, 1f)
-                            onScrubbing(true)
                         }
                     },
                     onDragEnd = {
                         scrubFraction?.let { f ->
-                            if (durationMs > 0) onSeek((f * durationMs).toLong())
+                            if (durationMs > 0) commitSeek((f * durationMs).toLong())
                         }
-                        scrubFraction = null; onScrubbing(false)
+                        scrubFraction = null
                     },
                     onDrag = { change, _ ->
                         change.consume()
@@ -1120,4 +1350,26 @@ private fun CustomSeekBar(
             )
         }
     }
+}
+
+@Composable
+private fun PlayerTimeLabel(
+    pollKey: Any?,
+    positionProvider: () -> Long,
+    durationProvider: () -> Long,
+) {
+    var posMs by remember(pollKey) { mutableLongStateOf(positionProvider().coerceAtLeast(0L)) }
+    var durMs by remember(pollKey) { mutableLongStateOf(durationProvider().coerceAtLeast(0L)) }
+    LaunchedEffect(pollKey) {
+        while (true) {
+            posMs = positionProvider().coerceAtLeast(0L)
+            val d = durationProvider()
+            if (d > 0) durMs = d
+            delay(250)
+        }
+    }
+    Text(
+        "${Formatters.formatDuration(posMs)} / ${Formatters.formatDuration(durMs)}",
+        color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false,
+    )
 }

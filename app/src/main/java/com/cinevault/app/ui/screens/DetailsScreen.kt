@@ -262,10 +262,6 @@ fun DetailsScreen(
                                 .padding(horizontal = 5.dp, vertical = 1.dp)
                         ) { Text(cert, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
                     }
-                    if (isEpisode) {
-                        MetaSep()
-                        Text("S${video.season ?: 1} · E${video.episode}", color = Accent, fontWeight = FontWeight.Bold)
-                    }
                 }
                 val fileLine = buildList {
                     add(Formatters.formatSize(video.sizeBytes))
@@ -274,6 +270,21 @@ fun DetailsScreen(
                     if (res.isNotBlank()) add(res)
                 }.joinToString("  ·  ")
                 if (fileLine.isNotBlank()) Text(fileLine, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodySmall)
+                if (isEpisode) {
+                    // Season/episode as its own nowrap chip — never wraps inside the meta line.
+                    Box(
+                        Modifier.clip(RoundedCornerShape(20.dp))
+                            .border(1.dp, Accent.copy(alpha = 0.7f), RoundedCornerShape(20.dp))
+                            .background(Color.Black.copy(alpha = 0.35f))
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            Formatters.seasonEpisode(video.season, video.episode),
+                            color = Accent, fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                            maxLines = 1, softWrap = false,
+                        )
+                    }
+                }
                 if (isEpisode && !video.episodeTitle.isNullOrBlank()) {
                     Text(video.episodeTitle!!, color = Color.White, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
                 }
@@ -626,7 +637,7 @@ private fun EpisodeRow(ep: LocalVideo, isCurrent: Boolean, onClick: () -> Unit, 
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("E${ep.episode}", color = Accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(Formatters.episodeCode(ep.episode), color = Accent, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, softWrap = false)
                 Text(
                     ep.episodeTitle?.takeIf { it.isNotBlank() } ?: ep.displayTitle,
                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,

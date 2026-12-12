@@ -47,6 +47,17 @@ object Formatters {
 
     fun releaseYear(iso: String?): Int? = iso?.take(4)?.toIntOrNull()
 
+    /** "S01 · E02" — zero-padded, single-line season/episode label used across the UI. */
+    fun seasonEpisode(season: Int?, episode: Int?): String =
+        if (episode == null) "" else "S%02d · E%02d".format(season ?: 1, episode)
+
+    /** Compact poster-badge form: "S01 E02". */
+    fun seasonEpisodeCompact(season: Int?, episode: Int?): String =
+        if (episode == null) "" else "S%02d E%02d".format(season ?: 1, episode)
+
+    fun episodeCode(episode: Int?): String =
+        if (episode == null) "" else "E%02d".format(episode)
+
     /** Sidecar subtitle files (same folder/name) for a video file-provider uri or path. */
     fun findSidecarSubtitles(context: Context, videoUri: Uri): List<Pair<String, Uri>> {
         val out = mutableListOf<Pair<String, Uri>>()

@@ -143,7 +143,7 @@ fun PosterCard(
                         .clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha = 0.65f))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
-                    Text(badge, color = Accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Text(badge, color = Accent, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
             }
             if (rating > 0f) {
@@ -190,7 +190,7 @@ fun VideoPosterCard(video: LocalVideo, modifier: Modifier = Modifier, onClick: (
         rating = video.voteAverage,
         progress = video.progress,
         badge = when {
-            video.episode != null && video.season != null -> "S${video.season} E${video.episode}"
+            video.episode != null -> Formatters.seasonEpisodeCompact(video.season, video.episode)
             video.isTv -> "TV"
             else -> null
         },
@@ -254,19 +254,21 @@ fun PosterRow(
     }
 }
 
-/** Simple horizontal row helper used with explicit item composables. */
+/** Keyed horizontal poster row — stable keys keep LazyRow recycling smooth (less jank). */
 @Composable
-fun HorizontalPosterRow(
-    items: List<@Composable () -> Unit>,
+fun <T> HorizontalPosterRow(
+    items: List<T>,
+    key: (T) -> Any,
     modifier: Modifier = Modifier,
+    content: @Composable (T) -> Unit,
 ) {
     LazyRow(
         modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
     ) {
-        items(items) { c ->
-            Box(Modifier.width(118.dp)) { c() }
+        items(items, key = key) { item ->
+            Box(Modifier.width(118.dp)) { content(item) }
         }
     }
 }

@@ -249,6 +249,24 @@ fun SettingsScreen(
             SwitchRow("Lock to landscape in player", playerPrefs.lockOrientationLandscape) {
                 repo.settings.playerPrefs = playerPrefs.copy(lockOrientationLandscape = it)
             }
+            Text("Playback engine", fontWeight = FontWeight.SemiBold)
+            Text(
+                "Auto = ExoPlayer first, LibVLC fallback when a codec fails (4K HEVC, E-AC3/DTS…). VLC-only forces the universal engine.",
+                color = TextSec, style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("auto" to "Auto", "exo" to "ExoPlayer", "vlc" to "VLC").forEach { (mode, label) ->
+                    val selected = playerPrefs.engineMode == mode
+                    Box(
+                        Modifier.clip(RoundedCornerShape(16.dp)).background(if (selected) Accent else Surface2)
+                            .clickable { repo.settings.playerPrefs = playerPrefs.copy(engineMode = mode) }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Text(label, color = if (selected) Color.Black else Color.White, fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+                    }
+                }
+            }
             Text(
                 "Gestures: swipe left/right to seek · swipe right edge for volume · swipe left edge for brightness · double-tap sides to skip · long-press for 2×.",
                 color = TextSec, style = MaterialTheme.typography.bodySmall,

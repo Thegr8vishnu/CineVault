@@ -35,10 +35,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material.icons.filled.SmartDisplay
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -91,9 +90,24 @@ data class ScreenState(
     val searchOpen: Boolean = false,
 )
 
+/** Prefer the device's highest refresh rate (e.g. 120 Hz) for smoother scrolling/playback. */
+fun applyMaxRefreshRate(activity: ComponentActivity) {
+    runCatching {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val best = activity.display?.supportedModes?.maxByOrNull { it.refreshRate }
+            if (best != null) {
+                val lp = activity.window.attributes
+                lp.preferredDisplayModeId = best.modeId
+                activity.window.attributes = lp
+            }
+        }
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyMaxRefreshRate(this)
         enableEdgeToEdge(statusBarStyle = androidx.activity.SystemBarStyle.dark(AndroidColor.TRANSPARENT))
         val repo = (application as CineVaultApp).repository
         setContent {
@@ -223,7 +237,10 @@ fun CineVaultRoot(repo: LibraryRepository) {
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                Crossfade(targetState = (screen.detailsVideoId != null) to screen.tab, label = "screen") { (isDetails, tab) ->
+                // No Crossfade: instant screen switches avoid double-composition jank.
+                run {
+                    val isDetails = screen.detailsVideoId != null
+                    val tab = screen.tab
                     when {
                         isDetails -> {
                             val v = videos.firstOrNull { it.id == screen.detailsVideoId }
@@ -280,7 +297,6 @@ fun CineVaultRoot(repo: LibraryRepository) {
                 BottomNav(
                     current = screen.tab,
                     onSelect = { goTab(it) },
-                    onSearch = { screen = screen.copy(searchOpen = true) },
                 )
             }
         }
@@ -288,7 +304,7 @@ fun CineVaultRoot(repo: LibraryRepository) {
 }
 
 @Composable
-private fun BottomNav(current: Tab, onSelect: (Tab) -> Unit, onSearch: () -> Unit) {
+private fun BottomNav(current: Tab, onSelect: (Tab) -> Unit) {
     Box(
         Modifier.fillMaxWidth().background(Bg).navigationBarsPadding()
             .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -301,18 +317,10 @@ private fun BottomNav(current: Tab, onSelect: (Tab) -> Unit, onSearch: () -> Uni
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            NavItem(Icons.Filled.Home, "Home", current == Tab.HOME) { onSelect(Tab.HOME) }
+            NavItem(Icons.Filled.SmartDisplay, "Home", current == Tab.HOME) { onSelect(Tab.HOME) }
             NavItem(Icons.Filled.Folder, "Files", current == Tab.FILES) { onSelect(Tab.FILES) }
-            NavItem(Icons.Filled.VideoLibrary, "Library", current == Tab.LIBRARY) { onSelect(Tab.LIBRARY) }
+            NavItem(Icons.Filled.Storage, "Library", current == Tab.LIBRARY) { onSelect(Tab.LIBRARY) }
             NavItem(Icons.Filled.Settings, "Settings", current == Tab.SETTINGS) { onSelect(Tab.SETTINGS) }
-            Column(
-                Modifier.weight(1f).clip(RoundedCornerShape(24.dp)).clickable(onClick = onSearch).padding(vertical = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Icon(Icons.Filled.Search, contentDescription = "Search", tint = TextSec, modifier = Modifier.size(23.dp))
-                Text("Search", fontSize = 11.sp, color = TextSec)
-            }
         }
     }
 }

@@ -23,10 +23,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -55,7 +57,9 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.cinevault.app.LibraryFilter
 import com.cinevault.app.data.local.LocalVideo
+import com.cinevault.app.data.local.SeriesSummary
 import com.cinevault.app.data.repo.LibraryRepository
+import com.cinevault.app.data.scan.FilenameParser
 import com.cinevault.app.data.repo.ScanProgress
 import com.cinevault.app.data.repo.groupIntoSeries
 import com.cinevault.app.ui.components.EmptyState
@@ -85,6 +89,7 @@ fun HomeScreen(
     onRescan: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
+    var libraryMenuOpen by remember { mutableStateOf(false) }
     val tmdbKeyValue by repo.settings.tmdbKey.collectAsState()
     val hasTmdbKey = tmdbKeyValue.isNotBlank()
     var bannerDismissed by remember { mutableStateOf(repo.settings.bannerDismissedAtLeastOnce) }
@@ -96,13 +101,40 @@ fun HomeScreen(
         videos.filter { it.isContinueWatching }.sortedByDescending { it.lastPlayedAt }
     }
     val recentlyAdded = remember(videos) { videos.sortedByDescending { it.dateAddedSec }.take(20) }
+    // Home rows collapse TV episodes into one series card (VidHub behaviour):
+    // hero and Recently Added show the show once, not once per episode.
+    val recentDisplay = remember(videos, repo.settings.groupEpisodes) {
+        if (!repo.settings.groupEpisodes) {
+            recentlyAdded.map { HomeDisplayItem.Video(it) }
+        } else {
+            val seriesByKey = groupIntoSeries(videos).associateBy { it.key }
+            val seen = mutableSetOf<String>()
+            val out = mutableListOf<HomeDisplayItem>()
+            for (v in recentlyAdded) {
+                if (out.size >= 20) break
+                if (v.isTv) {
+                    val k = seriesKeyOf(v)
+                    if (!seen.add(k)) continue
+                    val summary = seriesByKey[k]
+                    if (summary != null) out += HomeDisplayItem.Series(summary)
+                    else out += HomeDisplayItem.Video(v)
+                } else {
+                    out += HomeDisplayItem.Video(v)
+                }
+            }
+            out
+        }
+    }
     val favorites = remember(videos) { videos.filter { it.isFavorite } }
     val unmatchedCount = remember(videos) { videos.count { !it.isMatched } }
     val heroItems = remember(videos) {
-        videos.filter { it.isMatched && !it.backdropPath.isNullOrBlank() }
+        fun deduped(list: List<LocalVideo>): List<LocalVideo> =
+            list.distinctBy { v -> if (v.isTv) seriesKeyOf(v) else v.id }
+        val withBackdrop = videos.filter { it.isMatched && !it.backdropPath.isNullOrBlank() }
             .sortedWith(compareByDescending<LocalVideo> { it.voteAverage }.thenByDescending { it.dateAddedSec })
-            .take(8)
-            .ifEmpty { videos.filter { it.isMatched }.sortedByDescending { it.voteAverage }.take(8) }
+        deduped(withBackdrop).take(8).ifEmpty {
+            deduped(videos.filter { it.isMatched }.sortedByDescending { it.voteAverage }).take(8)
+        }
     }
 
     Box(Modifier.fillMaxSize().background(Bg)) {
@@ -140,21 +172,41 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Row(
-                        Modifier.clip(RoundedCornerShape(28.dp)).background(Color.Black.copy(alpha = 0.45f))
-                            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(28.dp))
-                            .clickable { onOpenLibrary(LibraryFilter.ALL) }
-                            .padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Box(
-                            Modifier.size(36.dp).clip(CircleShape).background(Color(0xFF101714)),
-                            contentAlignment = Alignment.Center,
+                    // Library selector pill (VidHub-style): logo + current library name.
+                    Box {
+                        Row(
+                            Modifier.clip(RoundedCornerShape(28.dp)).background(Color.Black.copy(alpha = 0.45f))
+                                .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(28.dp))
+                                .clickable { libraryMenuOpen = true }
+                                .padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Accent, modifier = Modifier.size(22.dp))
+                            Box(
+                                Modifier.size(36.dp).clip(CircleShape).background(Color(0xFF101714)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Accent, modifier = Modifier.size(22.dp))
+                            }
+                            Text("Files", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
                         }
-                        Text("CineVault", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
+                        DropdownMenu(expanded = libraryMenuOpen, onDismissRequest = { libraryMenuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Rescan Files") },
+                                trailingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = TextSec) },
+                                onClick = { libraryMenuOpen = false; onRescan() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Edit Media Center") },
+                                trailingIcon = { Icon(Icons.Filled.Settings, contentDescription = null, tint = TextSec) },
+                                onClick = { libraryMenuOpen = false; onOpenSettings() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Files") },
+                                trailingIcon = { Icon(Icons.Filled.Check, contentDescription = "Current library", tint = Accent) },
+                                onClick = { libraryMenuOpen = false; onOpenLibrary(LibraryFilter.ALL) },
+                            )
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircleIconButton(Icons.Filled.Search, "Search") { onSearch() }
@@ -225,48 +277,51 @@ fun HomeScreen(
             } else {
                 if (continueWatching.isNotEmpty()) {
                     SectionHeader("Continue Watching", continueWatching.size) { onOpenLibrary(LibraryFilter.CONTINUE) }
-                    HorizontalPosterRow(continueWatching.map { v ->
-                        { VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) } }
-                    })
+                    HorizontalPosterRow(items = continueWatching, key = { it.id }) { v ->
+                        VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) }
+                    }
                     Spacer(Modifier.height(6.dp))
                 }
 
-                SectionHeader("Recently Added", recentlyAdded.size) { onOpenLibrary(LibraryFilter.ALL) }
-                HorizontalPosterRow(recentlyAdded.map { v ->
-                    { VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) } }
-                })
+                SectionHeader("Recently Added", recentDisplay.size) { onOpenLibrary(LibraryFilter.ALL) }
+                HorizontalPosterRow(items = recentDisplay, key = { it.key }) { item ->
+                    when (item) {
+                        is HomeDisplayItem.Video -> VideoPosterCard(item.video, Modifier.width(118.dp)) { onOpenVideo(item.video) }
+                        is HomeDisplayItem.Series -> SeriesPosterCard(item.series, Modifier.width(118.dp)) { onOpenVideo(item.series.firstEpisode) }
+                    }
+                }
 
                 if (movies.isNotEmpty()) {
                     SectionHeader("Movies", movies.size) { onOpenLibrary(LibraryFilter.MOVIES) }
-                    HorizontalPosterRow(movies.take(20).map { v ->
-                        { VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) } }
-                    })
+                    HorizontalPosterRow(items = movies.take(20), key = { it.id }) { v ->
+                        VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) }
+                    }
                 }
 
                 if (series.isNotEmpty()) {
                     SectionHeader("TV Shows", series.size) { onOpenLibrary(LibraryFilter.TV) }
-                    HorizontalPosterRow(series.take(20).map { s ->
-                        { SeriesPosterCard(s, Modifier.width(118.dp)) { onOpenVideo(s.firstEpisode) } }
-                    })
+                    HorizontalPosterRow(items = series.take(20), key = { "s:${it.key}" }) { s ->
+                        SeriesPosterCard(s, Modifier.width(118.dp)) { onOpenVideo(s.firstEpisode) }
+                    }
                 } else if (tvEpisodes.isNotEmpty()) {
                     SectionHeader("TV Shows", tvEpisodes.size) { onOpenLibrary(LibraryFilter.TV) }
-                    HorizontalPosterRow(tvEpisodes.take(20).map { v ->
-                        { VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) } }
-                    })
+                    HorizontalPosterRow(items = tvEpisodes.take(20), key = { it.id }) { v ->
+                        VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) }
+                    }
                 }
 
                 if (favorites.isNotEmpty()) {
                     SectionHeader("Favorites", favorites.size) { onOpenLibrary(LibraryFilter.FAVORITES) }
-                    HorizontalPosterRow(favorites.take(20).map { v ->
-                        { VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) } }
-                    })
+                    HorizontalPosterRow(items = favorites.take(20), key = { it.id }) { v ->
+                        VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) }
+                    }
                 }
 
                 if (unmatchedCount > 0 && hasTmdbKey) {
                     SectionHeader("Needs Matching", unmatchedCount) { onOpenLibrary(LibraryFilter.UNMATCHED) }
-                    HorizontalPosterRow(videos.filter { !it.isMatched }.take(20).map { v ->
-                        { VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) } }
-                    })
+                    HorizontalPosterRow(items = videos.filter { !it.isMatched }.take(20), key = { it.id }) { v ->
+                        VideoPosterCard(v, Modifier.width(118.dp)) { onOpenVideo(v) }
+                    }
                 }
             }
             Spacer(Modifier.height(24.dp))
@@ -324,9 +379,10 @@ private fun HeroCarousel(items: List<LocalVideo>, onOpenVideo: (LocalVideo) -> U
                     )
                 )
                 Column(
-                    Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                         .clickable { onOpenVideo(v) }
                         .padding(horizontal = 20.dp, vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
@@ -334,10 +390,15 @@ private fun HeroCarousel(items: List<LocalVideo>, onOpenVideo: (LocalVideo) -> U
                         style = MaterialTheme.typography.headlineLarge,
                         fontWeight = FontWeight.ExtraBold,
                         color = Color.White,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         maxLines = 2, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(bottom = 2.dp),
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    ) {
                         if (v.voteAverage > 0f) {
                             Icon(Icons.Filled.Star, contentDescription = null, tint = Star, modifier = Modifier.size(16.dp))
                             Text("%.1f".format(v.voteAverage), fontWeight = FontWeight.Bold, color = Color.White)
@@ -351,7 +412,7 @@ private fun HeroCarousel(items: List<LocalVideo>, onOpenVideo: (LocalVideo) -> U
                         }
                         if (!v.genres.isNullOrBlank()) {
                             Text("|", color = Color.White.copy(alpha = 0.6f))
-                            Text(v.genres!!.take(48), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                            Text(v.genres!!.take(48), color = Color.White, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     }
                     if (!v.overview.isNullOrBlank()) {
@@ -359,10 +420,15 @@ private fun HeroCarousel(items: List<LocalVideo>, onOpenVideo: (LocalVideo) -> U
                             "「${v.displayTitle}」  ${v.overview}",
                             color = Color.White.copy(alpha = 0.92f),
                             style = MaterialTheme.typography.bodyMedium,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                             maxLines = 2, overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         v.imdbRating?.takeIf { it > 0 }?.let { r ->
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Box(
@@ -398,5 +464,16 @@ private fun HeroCarousel(items: List<LocalVideo>, onOpenVideo: (LocalVideo) -> U
             }
         }
     }
+}
+
+/** Stable grouping key for a show: TMDB id when matched, normalised title otherwise. */
+private fun seriesKeyOf(v: LocalVideo): String =
+    if (v.tmdbId != null && v.tmdbType == "tv") "tmdb:${v.tmdbId}"
+    else "title:${FilenameParser.normalize(v.cleanTitle)}"
+
+private sealed interface HomeDisplayItem {
+    val key: String
+    data class Video(val video: LocalVideo) : HomeDisplayItem { override val key: String get() = "v:${video.id}" }
+    data class Series(val series: SeriesSummary) : HomeDisplayItem { override val key: String get() = "s:${series.key}" }
 }
 
